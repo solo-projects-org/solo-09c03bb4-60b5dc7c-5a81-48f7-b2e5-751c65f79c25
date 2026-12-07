@@ -122,3 +122,10 @@ curl -s 'http://127.0.0.1:8000/readings?station_id=ST-A01&start=2026-06-01T00:00
 curl -s 'http://127.0.0.1:8000/readings/history?station_id=ST-A01&hour=2026-06-01T01:00:00Z'
 curl -s http://127.0.0.1:8000/cases/1/judgments
 ```
+
+## 9. 两场雨量取样对照档（新功能）
+
+两场积水复演误差对照用的雨量取样 API（`POST /rain-samples`、
+`GET /rain-samples/{id}`）及其“热身缺报补齐前后”完整 curl 演示见
+[`rain-sample-api.md`](rain-sample-api.md)，可执行自检脚本见
+[`demo_rain_sample.py`](demo_rain_sample.py)。

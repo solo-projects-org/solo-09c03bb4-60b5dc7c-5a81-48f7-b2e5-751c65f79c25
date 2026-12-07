@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -71,6 +72,42 @@ CREATE TABLE IF NOT EXISTS case_judgments (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_judgments_case ON case_judgments(case_id);
+
+-- 雨量取样对照档：每次成功取样生成一份不可变快照，旧档号永远取回当时内容
+CREATE TABLE IF NOT EXISTS rain_sample_archives (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,
+    event_a_start INTEGER NOT NULL,
+    event_b_start INTEGER NOT NULL,
+    compare_hours INTEGER NOT NULL,
+    warmup_hours INTEGER NOT NULL,
+    station_ids TEXT NOT NULL,  -- JSON 数组，保持请求顺序
+    pair_count INTEGER NOT NULL,
+    rainfall_count INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rain_sample_pairs (
+    archive_id INTEGER NOT NULL REFERENCES rain_sample_archives(id) ON DELETE CASCADE,
+    pair_index INTEGER NOT NULL,          -- 从 0 开始的配对序号（= 相对起算点偏移）
+    event_a_hour INTEGER NOT NULL,       -- A 场该对的当小时序号
+    event_b_hour INTEGER NOT NULL,       -- B 场该对的当小时序号
+    PRIMARY KEY (archive_id, pair_index)
+);
+CREATE INDEX IF NOT EXISTS idx_rain_sample_pairs_archive
+    ON rain_sample_pairs(archive_id);
+
+-- 档内冻结的逐时雨量：(档, 场次, 站, 小时) 唯一，每场每站每小时只交付一次
+CREATE TABLE IF NOT EXISTS rain_sample_items (
+    archive_id INTEGER NOT NULL REFERENCES rain_sample_archives(id) ON DELETE CASCADE,
+    event_label TEXT NOT NULL CHECK (event_label IN ('A', 'B')),
+    station_id TEXT NOT NULL,
+    hour INTEGER NOT NULL,
+    rain_mm REAL NOT NULL CHECK (rain_mm >= 0),
+    PRIMARY KEY (archive_id, event_label, station_id, hour)
+);
+CREATE INDEX IF NOT EXISTS idx_rain_sample_items_archive
+    ON rain_sample_items(archive_id);
 """
 
 
@@ -217,3 +254,99 @@ def get_judgment(conn: sqlite3.Connection, judgment_id: int) -> Optional[sqlite3
 
 def close_case(conn: sqlite3.Connection, case_id: int) -> None:
     conn.execute("UPDATE cases SET status='closed' WHERE id=?", (case_id,))
+
+
+# ------------------------------------------------------------- 雨量取样档
+
+def get_readings_for_stations(
+    conn: sqlite3.Connection,
+    station_ids: List[str],
+    start_hour: int,
+    end_hour: int,
+) -> Dict[Tuple[str, int], float]:
+    """一次取回多个站在 [start_hour, end_hour] 的全部读数（含零雨）。
+
+    返回 {(station_id, hour): rain_mm}；没有读数的键即缺报。
+    """
+    if not station_ids:
+        return {}
+    marks = ",".join("?" for _ in station_ids)
+    rows = conn.execute(
+        f"SELECT station_id, hour, rain_mm FROM readings"
+        f" WHERE station_id IN ({marks}) AND hour BETWEEN ? AND ?",
+        (*station_ids, start_hour, end_hour),
+    ).fetchall()
+    return {(str(r["station_id"]), int(r["hour"])): float(r["rain_mm"]) for r in rows}
+
+
+def save_sample_archive(
+    conn: sqlite3.Connection,
+    *,
+    source: str,
+    event_a_start: int,
+    event_b_start: int,
+    compare_hours: int,
+    warmup_hours: int,
+    station_ids: List[str],
+    pairs: List[Tuple[int, int, int]],
+    rainfall: Dict[Tuple[str, str, int], float],
+) -> int:
+    """在当前事务内写入一份取样档及其配对、冻结雨量，返回档号。
+
+    ``pairs`` 元素为 (pair_index, event_a_hour, event_b_hour)；
+    ``rainfall`` 键为 (event_label, station_id, hour)。
+    """
+    cur = conn.execute(
+        "INSERT INTO rain_sample_archives(source, event_a_start, event_b_start,"
+        " compare_hours, warmup_hours, station_ids, pair_count, rainfall_count,"
+        " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            source, event_a_start, event_b_start, compare_hours, warmup_hours,
+            json.dumps(station_ids, ensure_ascii=False),
+            len(pairs), len(rainfall), _now_iso(),
+        ),
+    )
+    archive_id = int(cur.lastrowid)
+    conn.executemany(
+        "INSERT INTO rain_sample_pairs"
+        "(archive_id, pair_index, event_a_hour, event_b_hour)"
+        " VALUES (?, ?, ?, ?)",
+        [(archive_id, idx, a_hour, b_hour) for idx, a_hour, b_hour in pairs],
+    )
+    conn.executemany(
+        "INSERT INTO rain_sample_items"
+        "(archive_id, event_label, station_id, hour, rain_mm)"
+        " VALUES (?, ?, ?, ?, ?)",
+        [
+            (archive_id, label, station, hour, rain_mm)
+            for (label, station, hour), rain_mm in rainfall.items()
+        ],
+    )
+    return archive_id
+
+
+def get_sample_archive(conn: sqlite3.Connection, archive_id: int) -> Optional[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM rain_sample_archives WHERE id=?", (archive_id,)
+    ).fetchone()
+
+
+def list_sample_archives(conn: sqlite3.Connection) -> List[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM rain_sample_archives ORDER BY id DESC"
+    ).fetchall()
+
+
+def get_sample_pairs(conn: sqlite3.Connection, archive_id: int) -> List[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM rain_sample_pairs WHERE archive_id=? ORDER BY pair_index",
+        (archive_id,),
+    ).fetchall()
+
+
+def get_sample_items(conn: sqlite3.Connection, archive_id: int) -> List[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM rain_sample_items WHERE archive_id=?"
+        " ORDER BY event_label, station_id, hour",
+        (archive_id,),
+    ).fetchall()

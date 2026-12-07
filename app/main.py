@@ -10,16 +10,30 @@ from fastapi import FastAPI, HTTPException, Query
 
 from . import db, times
 from .judge import Assessment, assess
+from .sample import (
+    SampleSpec,
+    interval_contains,
+    plan_sample,
+    role_intervals,
+)
 from .models import (
     BatchItemResult,
     BatchResponse,
     BatchSubmit,
     CaseCreate,
     CaseResponse,
+    EventMissingOut,
     HourRange,
+    MissingStationOut,
+    NoQualifiedPairDetail,
+    RainSampleArchiveOut,
+    RainSampleRequest,
+    RainSampleSummaryOut,
     ReadingOut,
     RejudgeResponse,
     RejudgeSubmit,
+    SamplePairOut,
+    SampleRainItemOut,
 )
 
 
@@ -375,6 +389,178 @@ def list_judgments(case_id: int) -> dict:
         {**it, "needed_hours": [x.model_dump() for x in it["needed_hours"]]}
         for it in items
     ]}
+
+
+# ------------------------------------------------------------- 雨量取样对照档
+
+@app.post("/rain-samples", response_model=RainSampleArchiveOut, status_code=201)
+def create_rain_sample(payload: RainSampleRequest) -> RainSampleArchiveOut:
+    """两场积水复演误差对照用的雨量取样。
+
+    按两场各自的 UTC 起算整点逐小时配对，每对要求两场所有站在当小时及
+    紧邻其前的热身时段都有实报（零雨也算）。至少凑齐一对时生成一份不可变
+    取样档（201）；一对也凑不齐时返回 422，detail 中只按场次给出缺报的
+    站号和时段，且不产生档。每次成功都发新档，旧档号可随时取回当时快照。
+    """
+    try:
+        start_a = times.dt_to_hour(payload.event_a_start)
+        start_b = times.dt_to_hour(payload.event_b_start)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    spec = SampleSpec(
+        event_a_start=start_a,
+        event_b_start=start_b,
+        compare_hours=payload.compare_hours,
+        warmup_hours=payload.warmup_hours,
+        station_ids=tuple(payload.station_ids),
+    )
+
+    with db.connect() as conn:
+        # 单连接内取齐两场所需并集的全部读数，保证档内是同一份已提交雨量
+        readings: Dict[Tuple[str, str, int], float] = {}
+        for label, start in (("A", start_a), ("B", start_b)):
+            lo = start - payload.warmup_hours
+            hi = start + payload.compare_hours - 1
+            station_readings = db.get_readings_for_stations(
+                conn, payload.station_ids, lo, hi)
+            for (station_id, hour), rain_mm in station_readings.items():
+                readings[(label, station_id, hour)] = rain_mm
+
+        plan = plan_sample(spec, readings)
+
+        if not plan.qualified_indices:
+            detail = _no_pair_detail(payload, spec, plan)
+            raise HTTPException(status_code=422, detail=detail.model_dump())
+
+        pairs = [
+            (idx, start_a + idx, start_b + idx)
+            for idx in plan.qualified_indices
+        ]
+        archive_id = db.save_sample_archive(
+            conn,
+            source=payload.source,
+            event_a_start=start_a,
+            event_b_start=start_b,
+            compare_hours=payload.compare_hours,
+            warmup_hours=payload.warmup_hours,
+            station_ids=payload.station_ids,
+            pairs=pairs,
+            rainfall=plan.rainfall,
+        )
+        row = db.get_sample_archive(conn, archive_id)
+        return _archive_out(conn, row)
+
+
+@app.get("/rain-samples", response_model=List[RainSampleSummaryOut])
+def list_rain_samples() -> List[RainSampleSummaryOut]:
+    """列出全部取样档（新档在前）。"""
+    with db.connect() as conn:
+        rows = db.list_sample_archives(conn)
+    return [_summary_from_archive_row(r) for r in rows]
+
+
+@app.get("/rain-samples/{archive_id}", response_model=RainSampleArchiveOut)
+def get_rain_sample(archive_id: int) -> RainSampleArchiveOut:
+    """按档号取回取样当时冻结的配对与逐时雨量（不受后续补报/更正影响）。"""
+    with db.connect() as conn:
+        row = db.get_sample_archive(conn, archive_id)
+        if row is None:
+            raise HTTPException(status_code=404,
+                                detail=f"雨量取样档 #{archive_id} 不存在")
+        return _archive_out(conn, row)
+
+
+def _no_pair_detail(payload: RainSampleRequest, spec: SampleSpec,
+                    plan) -> NoQualifiedPairDetail:
+    events: List[EventMissingOut] = []
+    for missing_event in plan.missing_by_event:
+        events.append(EventMissingOut(
+            event=missing_event.event,
+            required_start=times.hour_to_iso(missing_event.start_hour),
+            required_end=times.hour_to_iso(missing_event.end_hour),
+            stations=[
+                MissingStationOut(
+                    station_id=ms.station_id,
+                    missing_hours=_ranges_to_out(ms.intervals),
+                )
+                for ms in missing_event.stations
+            ],
+        ))
+    return NoQualifiedPairDetail(
+        message=(
+            f"没有任何一对小时满足两场全部 {len(spec.station_ids)} 个站在"
+            f"当小时及紧邻其前 {payload.warmup_hours} 小时热身时段均有实报"
+            "（零雨也算实报）；请按下列分场缺报时段补报后重新取样"
+        ),
+        missing_by_event=events,
+    )
+
+
+def _summary_from_archive_row(row) -> RainSampleSummaryOut:
+    return RainSampleSummaryOut(
+        archive_id=row["id"],
+        created_at=row["created_at"],
+        source=row["source"],
+        event_a_start=times.hour_to_iso(int(row["event_a_start"])),
+        event_b_start=times.hour_to_iso(int(row["event_b_start"])),
+        compare_hours=int(row["compare_hours"]),
+        warmup_hours=int(row["warmup_hours"]),
+        station_ids=json.loads(row["station_ids"]),
+        pair_count=int(row["pair_count"]),
+        rainfall_count=int(row["rainfall_count"]),
+    )
+
+
+def _archive_out(conn, row) -> RainSampleArchiveOut:
+    pairs_rows = db.get_sample_pairs(conn, row["id"])
+    items_rows = db.get_sample_items(conn, row["id"])
+
+    pair_indices = [int(p["pair_index"]) for p in pairs_rows]
+    comparison_iv, warmup_iv = role_intervals(
+        pair_indices, int(row["warmup_hours"]))
+    start_a = int(row["event_a_start"])
+    start_b = int(row["event_b_start"])
+
+    rainfall_items: List[SampleRainItemOut] = []
+    for item in items_rows:
+        label = item["event_label"]
+        event_start = start_a if label == "A" else start_b
+        offset = int(item["hour"]) - event_start
+        roles: List[str] = []
+        if interval_contains(comparison_iv, offset):
+            roles.append("comparison")
+        if interval_contains(warmup_iv, offset):
+            roles.append("warmup")
+        rainfall_items.append(SampleRainItemOut(
+            event=label,
+            station_id=item["station_id"],
+            hour=times.hour_to_iso(int(item["hour"])),
+            rain_mm=float(item["rain_mm"]),
+            roles=roles,
+        ))
+
+    return RainSampleArchiveOut(
+        archive_id=int(row["id"]),
+        created_at=row["created_at"],
+        source=row["source"],
+        event_a_start=times.hour_to_iso(start_a),
+        event_b_start=times.hour_to_iso(start_b),
+        compare_hours=int(row["compare_hours"]),
+        warmup_hours=int(row["warmup_hours"]),
+        station_ids=json.loads(row["station_ids"]),
+        pair_count=int(row["pair_count"]),
+        pairs=[
+            SamplePairOut(
+                pair_index=int(p["pair_index"]),
+                event_a_hour=times.hour_to_iso(int(p["event_a_hour"])),
+                event_b_hour=times.hour_to_iso(int(p["event_b_hour"])),
+            )
+            for p in pairs_rows
+        ],
+        rainfall_count=int(row["rainfall_count"]),
+        rainfall=rainfall_items,
+    )
 
 
 # ---------------------------------------------------------------- small utils
